@@ -1,22 +1,28 @@
 // ============================================================================
-// hybrid_audio_compressor.cpp  —  full source dump
-// C++17, single file. Build:  g++ -std=c++17 -O2 hybrid_audio_compressor.cpp
+// hybrid_audio_compressor.cpp — v3 full source dump
+// C++17, single file. Build: g++ -std=c++17 -O2 hybrid_audio_compressor.cpp
 //
-// Stream format (version 2):
-//   magic 'AH', version, quality, sample_rate(f32 bits), total_samples
-//   6 per-mode shared Huffman tables (one per Mode enum value)
-//   per block: mode, payload_size, comp_size, backend, entropy-coded bits
+// v3 changes over v2 (all in the DWT path):
+//   * Zero-run-length tokens in DWT residual streams (JPEG2000-style):
+//       symbol 0   = single zero residual
+//       symbol 254 = ZRUN: zero run of (next_byte + 2), 2..256
+//       symbol 255 = BIGVAL: uint16 LE zigzag value follows
+//   * Per-context APCT bypass: encoder picks fold+XOR-delta or raw per
+//     context stream, stores a 1-byte flag; decoder applies only if set.
+//   * Three-way context split (own Huffman table each):
+//       ctx0 = finest detail band  [n/2, n)
+//       ctx1 = deeper detail bands [n>>depth, n/2)
+//       ctx2 = low/approximation band [0, n>>depth)
 //
-// Modes:
-//   0 RAW      lossless int16 PCM
-//   1 MDCT     1024-point MDCT + psychoacoustic scalar quantization (TDAC)
-//   2 LPC      12th-order Levinson-Durbin + quantized residual
-//   3 CARRIER  small real-DFT peak set (sinusoidal model)
-//   4 NOISE    temporal envelope + deterministic PRNG noise
-//   5 DWT      LeGall 5/3 integer lifting + inter-block coefficient
-//              prediction (stores ONLY differences; reversible => lossless)
+// Stream format:
+// magic 'AH', version 3, quality, sample_rate, total_samples
+// NUM_MODES*3 shared canonical Huffman tables
+// per block:
+//   non-DWT: mode | raw_len(16) | comp_len(16) | backend | comp bytes
+//   DWT:     mode | hdr_len(16) | hdr raw | { apct_flag | raw_len |
+//              comp_len | backend | comp } x 3 contexts
 //
-// Entropy backends per block: 0 RAW, 1 RLE, 2 HUFF (shared per-mode table)
+// Entropy backends: 0 RAW, 1 RLE, 2 HUFF
 // ============================================================================
 
 #include <algorithm>
@@ -56,12 +62,17 @@ public:
     enum Backend : uint8_t { BACKEND_RAW = 0, BACKEND_RLE = 1, BACKEND_HUFF = 2 };
 
 private:
-    static constexpr size_t BLOCK = 512;   // hop / samples per block
-    static constexpr size_t MDCT_N = 1024; // window length (N/2 coeffs)
+    static constexpr size_t BLOCK = 512;
+    static constexpr size_t MDCT_N = 1024;
     static constexpr size_t MAX_PEAKS = 8;
     static constexpr size_t LPC_ORDER = 12;
     static constexpr size_t ENV_SEGS = 16;
-    static constexpr size_t DWT_MIN_LEN = 16; // min band length to recurse
+    static constexpr size_t DWT_MIN_LEN = 16;
+
+    static constexpr size_t NUM_CONTEXTS = 3; // DWT band contexts
+    static constexpr uint8_t TOK_ZRUN = 254;  // zero-run escape
+    static constexpr uint8_t TOK_BIGVAL = 255; // 2-byte zigzag escape
+    static constexpr int32_t TOK_MAXZZ = 253; // max zigzag in a plain symbol
 
     // ------------------------------------------------------------------
     // little-endian helpers
@@ -82,8 +93,16 @@ private:
         return int16_t(std::lround(std::clamp(x, -32768.0f, 32767.0f)));
     }
 
+    // zigzag map <-> int32 residual
+    static uint32_t zigzag(int32_t r) {
+        return uint32_t((r << 1) ^ (r >> 31));
+    }
+    static int32_t unzigzag(uint32_t z) {
+        return int32_t((z >> 1) ^ (~(z & 1) + 1));
+    }
+
     // ==================================================================
-    // HUFFMAN (canonical, two-pass static; shared per-mode tables)
+    // HUFFMAN (canonical, two-pass static; one table per (mode, ctx))
     // ==================================================================
     struct HuffNode {
         uint32_t freq = 0;
@@ -95,15 +114,12 @@ private:
         uint32_t nsym = 0;
         uint8_t sym[256];
         uint8_t len[256];
-        // canonical decode accelerators
         uint32_t first_code[33] = {0};
         uint32_t count[33] = {0};
-        uint32_t offset[33] = {0}; // index into sym_sorted
+        uint32_t offset[33] = {0};
         uint8_t sym_sorted[256];
     };
 
-    // Build code lengths from frequencies (heap-based Huffman tree),
-    // then assign canonical codes.
     static void build_codes(const uint32_t freq[256],
                             uint32_t code[256], uint8_t len[256]) {
         for (int s = 0; s < 256; ++s) { code[s] = 0; len[s] = 0; }
@@ -135,7 +151,6 @@ private:
             stack.push_back({nodes[n].left, d + 1});
             stack.push_back({nodes[n].right, d + 1});
         }
-        // canonical assignment: sort by (len, sym)
         int syms[256], n = 0;
         for (int s = 0; s < 256; ++s) if (depth[s]) syms[n++] = s;
         std::sort(syms, syms + n, [&](int a, int b) {
@@ -149,7 +164,6 @@ private:
         }
     }
 
-    // serialize table: put16(nsym), then (sym byte + put16(len)) per symbol
     static void serialize_table(const uint8_t len[256], std::vector<uint8_t>& out) {
         int nsym = 0;
         for (int s = 0; s < 256; ++s) if (len[s]) ++nsym;
@@ -167,37 +181,27 @@ private:
             t.len[i] = uint8_t(get16(v, pos));
             if (t.len[i] == 0 || t.len[i] > 32) return false;
         }
-        // sort indices by (len, sym)
         std::vector<uint32_t> order(t.nsym);
         for (uint32_t i = 0; i < t.nsym; ++i) order[i] = i;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
             return t.len[a] != t.len[b] ? t.len[a] < t.len[b] : t.sym[a] < t.sym[b]; });
         for (uint32_t l = 1; l <= 32; ++l) { t.count[l] = 0; t.first_code[l] = 0; }
-        for (uint32_t i = 0; i < t.nsym; ++i) ++t.count[t.len[i]];
-        // first canonical code per length
         uint32_t code = 0;
         for (uint32_t l = 1; l <= 32; ++l) {
             t.first_code[l] = code;
             code = (code + t.count[l]) << 1;
         }
-        // offsets + sorted symbols
         uint32_t acc = 0;
         for (uint32_t l = 1; l <= 32; ++l) { t.offset[l] = acc; acc += t.count[l]; }
-        for (uint32_t i = 0; i < t.nsym; ++i)
-            t.sym_sorted[t.offset[t.len[i]] + (i - t.offset[t.len[i]])] = t.sym[i];
-        // recompute sym_sorted properly: place in (len,sym) order
-        {
-            uint32_t idx[33];
-            for (uint32_t l = 1; l <= 32; ++l) idx[l] = t.offset[l];
-            for (uint32_t i = 0; i < t.nsym; ++i) {
-                uint32_t l = t.len[order[i]];
-                t.sym_sorted[idx[l]++] = t.sym[order[i]];
-            }
+        uint32_t idx[33];
+        for (uint32_t l = 1; l <= 32; ++l) idx[l] = t.offset[l];
+        for (uint32_t i = 0; i < t.nsym; ++i) {
+            uint32_t l = t.len[order[i]];
+            t.sym_sorted[idx[l]++] = t.sym[order[i]];
         }
         return true;
     }
 
-    // pack data with canonical codes, MSB-first
     static std::vector<uint8_t> pack(const std::vector<uint8_t>& data,
                                      const uint32_t code[256], const uint8_t len[256]) {
         std::vector<uint8_t> bits;
@@ -220,7 +224,7 @@ private:
             for (int b = 7; b >= 0 && out.size() < expect; --b) {
                 cur = (cur << 1) | ((bits[i] >> b) & 1);
                 ++cl;
-                if (cl > 32) { cur = 0; cl = 0; continue; } // corrupt stream guard
+                if (cl > 32) { cur = 0; cl = 0; continue; }
                 if (t.count[cl] && cur >= t.first_code[cl] &&
                     cur - t.first_code[cl] < t.count[cl]) {
                     out.push_back(t.sym_sorted[t.offset[cl] + cur - t.first_code[cl]]);
@@ -232,9 +236,9 @@ private:
     }
 
     // ==================================================================
-    // RLE (escape-free, control-byte format)
-    //   c <= 127 : copy next c literals
-    //   c >= 128 : repeat next byte (c - 126) times (2..129)
+    // RLE (escape-free control-byte format)
+    // c <= 127 : copy next c literals
+    // c >= 128 : repeat next byte (c - 126) times (2..129)
     // ==================================================================
     static std::vector<uint8_t> rle_encode(const std::vector<uint8_t>& d) {
         std::vector<uint8_t> out;
@@ -282,7 +286,7 @@ private:
     }
 
     // ==================================================================
-    // APCT-style reversible byte transform (fold + XOR-delta), mod 256
+    // APCT reversible byte transform (fold + XOR-delta), mod 256
     // ==================================================================
     static constexpr uint8_t FOLD_OFF = 0x37;
     static std::vector<uint8_t> apct_encode(const std::vector<uint8_t>& d) {
@@ -307,7 +311,7 @@ private:
     }
 
     // ==================================================================
-    // PSYCHOACOUSTIC MODEL (Bark spreading + Terhardt absolute threshold)
+    // PSYCHOACOUSTIC MODEL
     // ==================================================================
     class Psychoacoustic {
         static constexpr size_t BANDS = 24;
@@ -328,18 +332,15 @@ private:
             return 15.81f + 7.5f * (dz + 0.474f)
                  - 17.5f * std::sqrt(1.0f + (dz + 0.474f) * (dz + 0.474f));
         }
-
         static std::vector<float> masking_thresholds_db(
                 const std::vector<float>& coeffs, float sample_rate) {
             const size_t K = coeffs.size();
             const float nyq = sample_rate * 0.5f;
-
             std::vector<float> band_energy(BANDS, 0.0f);
             std::vector<int> band_count(BANDS, 0);
             std::vector<float> band_freq(BANDS);
             for (size_t b = 0; b < BANDS; ++b)
                 band_freq[b] = 229.0f * (std::pow(2.0f, float(b) / 3.0f) - 1.0f);
-
             for (size_t k = 0; k < K; ++k) {
                 float freq = (float(k) + 0.5f) * nyq / float(K);
                 size_t b = 0;
@@ -347,13 +348,11 @@ private:
                 band_energy[b] += coeffs[k] * coeffs[k];
                 band_count[b] += 1;
             }
-
             std::vector<float> spl(BANDS, -120.0f);
             for (size_t b = 0; b < BANDS; ++b)
                 if (band_count[b] > 0)
                     spl[b] = 90.0f + 10.0f * std::log10(
                         std::max(band_energy[b] / band_count[b], 1e-12f));
-
             std::vector<float> spread(BANDS, -120.0f);
             for (size_t i = 0; i < BANDS; ++i) {
                 if (spl[i] <= -119.0f) continue;
@@ -363,7 +362,6 @@ private:
                     spread[j] = std::max(spread[j], spl[i] + spreading_db(bj - bi));
                 }
             }
-
             std::vector<float> thr(K);
             for (size_t k = 0; k < K; ++k) {
                 float freq = (float(k) + 0.5f) * nyq / float(K);
@@ -373,7 +371,6 @@ private:
             }
             return thr;
         }
-
         static std::vector<float> perceptual_weights(
                 const std::vector<float>& coeffs, float sample_rate,
                 float quality_factor) {
@@ -391,7 +388,7 @@ private:
     };
 
     // ==================================================================
-    // MDCT (correct kernel, sine window; caller handles TDAC overlap-add)
+    // MDCT
     // ==================================================================
     class MDCT {
         size_t N;
@@ -410,7 +407,6 @@ private:
                 win[n2] = std::sin(M_PI * (n2 + 0.5f) / N);
         }
         size_t coeffs() const { return N / 2; }
-
         void forward(const float* frame, float* out) const {
             for (size_t k = 0; k < N / 2; ++k) {
                 float s = 0.0f;
@@ -432,31 +428,25 @@ private:
 
     // ==================================================================
     // DWT: LeGall 5/3 integer lifting, adaptive depth (reversible)
-    // One level over x[0..n): evens x[0..half), odds x[half..n)
     // ==================================================================
     static void dwt53_level(std::vector<int32_t>& x, size_t n) {
         size_t half = n / 2;
-        // predict (high-pass)
         for (size_t i = 0; i + 1 < half; ++i)
             x[half + i] -= (x[i] + x[i + 1]) >> 1;
         x[n - 1] -= x[half - 1];
-        // update (low-pass)
         for (size_t i = 0; i + 1 < half; ++i)
             x[i] += (x[half + i] + x[half + i + 1] + 2) >> 2;
         x[half - 1] += (x[half] + 2) >> 2;
     }
     static void idwt53_level(std::vector<int32_t>& x, size_t n) {
         size_t half = n / 2;
-        // undo update
         for (size_t i = 0; i + 1 < half; ++i)
             x[i] -= (x[half + i] + x[half + i + 1] + 2) >> 2;
         x[half - 1] -= (x[half] + 2) >> 2;
-        // undo predict
         for (size_t i = 0; i + 1 < half; ++i)
             x[half + i] += (x[i] + x[i + 1]) >> 1;
         x[n - 1] += x[half - 1];
     }
-    // deterministic adaptive depth from n (both sides re-derive it)
     static size_t dwt_depth_for(size_t n) {
         size_t depth = 0, m = n;
         while (m >= DWT_MIN_LEN && (m / 2) >= 2) { m /= 2; ++depth; }
@@ -468,7 +458,6 @@ private:
     }
     static void dwt_inverse(std::vector<int32_t>& x, size_t n) {
         size_t depth = dwt_depth_for(n);
-        // replay level lengths in reverse
         std::vector<size_t> lens;
         size_t m = n;
         for (size_t d = 0; d < depth; ++d) { lens.push_back(m); m /= 2; }
@@ -476,16 +465,93 @@ private:
     }
 
     // ------------------------------------------------------------------
+    // DWT token emission / parsing per band
+    //   symbol 0        : single zero residual
+    //   symbol 1..253   : zigzag value 1..253
+    //   symbol 254 ZRUN : zero run, length = next_byte + 2  (2..256)
+    //   symbol 255 BIGVAL: uint16 LE zigzag value follows
+    // ------------------------------------------------------------------
+    static void emit_band(const std::vector<int32_t>& x, size_t begin, size_t end,
+                          std::vector<int32_t>& prev, std::vector<uint8_t>& out) {
+        size_t i = begin;
+        while (i < end) {
+            int32_t res = x[i] - prev[i];
+            if (res == 0) {
+                // count zero run within the band
+                size_t run = 1;
+                while (i + run < end && x[i + run] == prev[i + run]) ++run;
+                i += run;
+                if (run == 1) {
+                    out.push_back(0); // single zero residual
+                } else {
+                    while (run > 0) { // chain ZRUN tokens (max 256 each)
+                        size_t chunk = std::min<size_t>(run, 256);
+                        out.push_back(TOK_ZRUN);
+                        out.push_back(uint8_t(chunk - 2));
+                        run -= chunk;
+                    }
+                }
+                // zero residuals: x[i] == prev[i], prev unchanged
+            } else {
+                uint32_t zz = zigzag(res);
+                if (zz <= TOK_MAXZZ) {
+                    out.push_back(uint8_t(zz)); // symbols 1..253 (0 taken by zero)
+                } else {
+                    out.push_back(TOK_BIGVAL);
+                    put16(out, uint16_t(zz));
+                }
+                prev[i] = x[i];
+                ++i;
+            }
+        }
+    }
+
+    static bool parse_band(const uint8_t*& p, const uint8_t* pe,
+                           std::vector<int32_t>& x, size_t begin, size_t end,
+                           std::vector<int32_t>& prev) {
+        size_t i = begin;
+        while (i < end) {
+            if (p >= pe) return false;
+            uint8_t s = *p++;
+            if (s <= TOK_MAXZZ) {
+                uint32_t zz = s; // symbol s = zigzag s (s>=1 here, 0 handled below)
+                if (s == 0) zz = 0; // single zero residual
+                int32_t res = (s == 0) ? 0 : unzigzag(zz);
+                if (i >= x.size()) return false;
+                x[i] = prev[i] + res;
+                prev[i] = x[i];
+                ++i;
+            } else if (s == TOK_ZRUN) {
+                if (p >= pe) return false;
+                size_t run = size_t(*p++) + 2;
+                if (i + run > end) return false;
+                for (size_t j = 0; j < run; ++j) { x[i + j] = prev[i + j]; }
+                i += run; // prev unchanged (residuals are 0)
+            } else { // TOK_BIGVAL
+                if (p + 2 > pe) return false;
+                uint32_t zz = uint32_t(p[0]) | (uint32_t(p[1]) << 8);
+                p += 2;
+                int32_t res = unzigzag(zz);
+                if (i >= x.size()) return false;
+                x[i] = prev[i] + res;
+                prev[i] = x[i];
+                ++i;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
     // MODE encoders / decoders
     // ------------------------------------------------------------------
     float base_step(QualityMode q) const {
         switch (q) {
-            case QUALITY_STUDIO:   return 0.002f;
-            case QUALITY_HIGH:     return 0.006f;
+            case QUALITY_STUDIO: return 0.002f;
+            case QUALITY_HIGH: return 0.006f;
             case QUALITY_STANDARD: return 0.015f;
-            case QUALITY_MOBILE:   return 0.035f;
-            case QUALITY_LOW:      return 0.070f;
-            default:               return 0.0f;
+            case QUALITY_MOBILE: return 0.035f;
+            case QUALITY_LOW: return 0.070f;
+            default: return 0.0f;
         }
     }
 
@@ -504,20 +570,16 @@ private:
         float step = base_step(q);
         float qf = 1.0f - float(q) / float(QUALITY_LOW);
 
-        // pass A: flat quantization -> weights
         std::vector<float> flat(c.size());
         for (size_t k = 0; k < c.size(); ++k)
             flat[k] = std::round(c[k] / step) * step;
         auto wA = Psychoacoustic::perceptual_weights(flat, sr, qf);
 
-        // weighted indices (stored)
         std::vector<int16_t> idx(c.size());
         for (size_t k = 0; k < c.size(); ++k) {
             float eff = step * wA[k];
             idx[k] = clamp16(std::round(c[k] / eff));
         }
-        // decoder-consistent dequantization for overlap feed:
-        //   q[k] = idx[k]*step * weights(idx[k]*step)[k]
         std::vector<float> c0(c.size());
         for (size_t k = 0; k < c.size(); ++k) c0[k] = float(idx[k]) * step;
         auto wB = Psychoacoustic::perceptual_weights(c0, sr, qf);
@@ -543,12 +605,13 @@ private:
         float qf = float(payload[pos++]) / 255.0f;
         size_t K = MDCT_N / 2;
         std::vector<float> c0(K);
-        for (size_t k = 0; k < K; ++k)
-            c0[k] = float(int16_t(payload[pos] | (payload[pos + 1] << 8))) * step,
+        for (size_t k = 0; k < K; ++k) {
+            c0[k] = float(int16_t(payload[pos] | (payload[pos + 1] << 8))) * step;
             pos += 2;
+        }
         auto w = Psychoacoustic::perceptual_weights(c0, sr, qf);
         std::vector<float> c(K);
-        for (size_t k = 0; k < K; ++k) c[k] = c0[k] * w[k]; // same as encoder feed
+        for (size_t k = 0; k < K; ++k) c[k] = c0[k] * w[k];
         std::vector<float> rec(MDCT_N);
         mdct.inverse(c.data(), rec.data());
         for (size_t i = 0; i < MDCT_N / 2; ++i) out.push_back(overlap[i] + rec[i]);
@@ -559,12 +622,10 @@ private:
     std::vector<uint8_t> encode_lpc(const std::vector<float>& block, QualityMode q) const {
         std::vector<float> x(block);
         if (x.size() < LPC_ORDER + 1) x.resize(LPC_ORDER + 1, 0.0f);
-
         std::vector<float> r(LPC_ORDER + 1, 0.0f);
         for (size_t k = 0; k <= LPC_ORDER; ++k)
             for (size_t i = 0; i + k < x.size(); ++i) r[k] += x[i] * x[i + k];
         if (r[0] <= 0.0f) r[0] = 1e-9f;
-
         std::vector<float> a(LPC_ORDER, 0.0f), tmp(LPC_ORDER, 0.0f);
         float e = r[0];
         for (size_t i = 0; i < LPC_ORDER; ++i) {
@@ -577,7 +638,6 @@ private:
             e *= (1.0f - k_i * k_i);
             if (e <= 0.0f) e = 1e-9f;
         }
-
         std::vector<uint8_t> payload;
         for (float ai : a)
             put16(payload, uint16_t(std::lround(
@@ -614,7 +674,7 @@ private:
         out.insert(out.end(), y.begin(), y.end());
     }
 
-    // ---- Carrier (sinusoidal model) ----
+    // ---- Carrier ----
     std::vector<uint8_t> encode_carrier(const std::vector<float>& block,
                                         QualityMode q) const {
         const size_t M = 256;
@@ -629,7 +689,7 @@ private:
             mag[k] = std::sqrt(re * re + im * im) / float(M);
             ph[k] = std::atan2(-im, re);
         }
-        std::vector<std::array<float, 3>> peaks; // freq, amp, phase
+        std::vector<std::array<float, 3>> peaks;
         float maxm = 0.0f;
         for (float m : mag) maxm = std::max(maxm, m);
         float thr = 0.15f * maxm;
@@ -640,11 +700,11 @@ private:
         std::vector<uint8_t> payload;
         payload.push_back(uint8_t(peaks.size()));
         for (auto& pk : peaks) {
-            if (q <= QUALITY_HIGH) { // 16-bit triple
+            if (q <= QUALITY_HIGH) {
                 put16(payload, uint16_t(std::clamp(pk[0], 0.0f, 1.0f) * 65535.0f));
                 put16(payload, uint16_t(std::clamp(pk[1] * 8.0f, 0.0f, 1.0f) * 65535.0f));
                 put16(payload, uint16_t((pk[2] / (2.0f * float(M_PI)) + 0.5f) * 65535.0f));
-            } else { // 8-bit pair (phase dropped)
+            } else {
                 payload.push_back(uint8_t(std::clamp(pk[0], 0.0f, 1.0f) * 255.0f));
                 payload.push_back(uint8_t(std::clamp(pk[1] * 8.0f, 0.0f, 1.0f) * 255.0f));
             }
@@ -693,7 +753,7 @@ private:
             payload.push_back(uint8_t(
                 cnt ? std::min(sum / cnt / (maxv + 1e-9f), 1.0f) * 255.0f : 0));
         }
-        put32(payload, 0x2545F491u); // fixed deterministic seed
+        put32(payload, 0x2545F491u);
         return payload;
     }
 
@@ -703,7 +763,7 @@ private:
         float maxv = float(p[pos++]) / 255.0f;
         std::vector<float> env(ENV_SEGS);
         for (auto& e : env) e = float(p[pos++]) / 255.0f;
-        pos += 4; // seed (fixed, decoder-owned)
+        pos += 4;
         std::mt19937 rng(0x2545F491u);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
         size_t seg = std::max<size_t>(n_samples / ENV_SEGS, 1);
@@ -713,43 +773,61 @@ private:
         }
     }
 
-    // ---- DWT: store ONLY differences from the previous block's DWT ----
-    std::vector<uint8_t> encode_dwt(const std::vector<float>& block,
-                                    std::vector<int32_t>& prev_dwt) const {
-        std::vector<int32_t> x(block.size());
-        for (size_t i = 0; i < block.size(); ++i)
-            x[i] = std::lround(block[i] * 32767.0f);
-        dwt_forward(x, x.size());
+    // ------------------------------------------------------------------
+    // DWT: three band contexts + zero-run tokens + inter-block diff
+    // Returns: hdr = put16(n); tokens[ctx] per band.
+    //   ctx0 = finest detail  [n/2, n)
+    //   ctx1 = deeper detail  [low_len, n/2)
+    //   ctx2 = low band       [0, low_len)
+    // ------------------------------------------------------------------
+    struct DwtStreams {
+        std::vector<uint8_t> hdr;
+        std::array<std::vector<uint8_t>, NUM_CONTEXTS> tokens;
+    };
 
-        std::vector<uint8_t> payload;
-        put16(payload, uint16_t(x.size()));
-        for (size_t i = 0; i < x.size(); ++i) {
-            int32_t pred = (i < prev_dwt.size()) ? prev_dwt[i] : 0;
-            int32_t res = x[i] - pred;             // ONLY the difference stored
-            uint32_t zz = uint32_t((res << 1) ^ (res >> 31)); // zigzag map
-            while (zz >= 0x80) {
-                payload.push_back(uint8_t(0x80 | (zz & 0x7F)));
-                zz >>= 7;
-            }
-            payload.push_back(uint8_t(zz));
-            prev_dwt[i] = x[i];                    // update predictor state
-        }
-        return payload;
+    DwtStreams encode_dwt(const std::vector<float>& block,
+                          std::vector<int32_t>& prev_dwt) const {
+        DwtStreams st;
+        size_t n = block.size();
+        put16(st.hdr, uint16_t(n));
+
+        std::vector<int32_t> x(n);
+        for (size_t i = 0; i < n; ++i)
+            x[i] = std::lround(block[i] * 32767.0f);
+        dwt_forward(x, n);
+
+        size_t depth = dwt_depth_for(n);
+        size_t low_len = n >> depth; // approximation band length
+        size_t half = n / 2;
+
+        // emission order: low band, deeper details, finest details
+        emit_band(x, 0, low_len, prev_dwt, st.tokens[2]);
+        emit_band(x, low_len, half, prev_dwt, st.tokens[1]);
+        emit_band(x, half, n, prev_dwt, st.tokens[0]);
+        return st;
     }
 
-    void decode_dwt(const std::vector<uint8_t>& p, size_t pos,
-                    std::vector<int32_t>& prev_dwt, std::vector<float>& out) const {
-        size_t n = get16(p, pos);
-        std::vector<int32_t> x(n);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t zz = 0; int shift = 0; uint8_t b;
-            do { b = p[pos++]; zz |= uint32_t(b & 0x7F) << shift; shift += 7; }
-            while (b & 0x80);
-            int32_t res = int32_t((zz >> 1) ^ (~(zz & 1) + 1)); // un-zigzag
-            int32_t pred = (i < prev_dwt.size()) ? prev_dwt[i] : 0;
-            x[i] = pred + res;
-            prev_dwt[i] = x[i];
-        }
+    void decode_dwt(const DwtStreams& st, std::vector<int32_t>& prev_dwt,
+                    std::vector<float>& out) const {
+        size_t pos = 0;
+        size_t n = get16(st.hdr, pos);
+        std::vector<int32_t> x(n, 0);
+        size_t depth = dwt_depth_for(n);
+        size_t low_len = n >> depth;
+        size_t half = n / 2;
+
+        const uint8_t* p2 = st.tokens[2].data();
+        const uint8_t* pe2 = p2 + st.tokens[2].size();
+        const uint8_t* p1 = st.tokens[1].data();
+        const uint8_t* pe1 = p1 + st.tokens[1].size();
+        const uint8_t* p0 = st.tokens[0].data();
+        const uint8_t* pe0 = p0 + st.tokens[0].size();
+
+        bool ok = parse_band(p2, pe2, x, 0, low_len, prev_dwt) &&
+                  parse_band(p1, pe1, x, low_len, half, prev_dwt) &&
+                  parse_band(p0, pe0, x, half, n, prev_dwt);
+        if (!ok) { out.resize(out.size() + n, 0.0f); return; } // corrupt guard
+
         dwt_inverse(x, n);
         for (size_t i = 0; i < n; ++i)
             out.push_back(float(std::clamp(x[i], -32768, 32767)) / 32767.0f);
@@ -759,11 +837,9 @@ private:
     // Mode selection
     // ------------------------------------------------------------------
     Mode select_mode(const std::vector<float>& block, QualityMode q) const {
-        if (q == QUALITY_MASTER) return MODE_RAW; // lossless guarantee
-
+        if (q == QUALITY_MASTER) return MODE_RAW;
         float energy = 0.0f, peak = 0.0f;
         for (float v : block) { energy += v * v; peak = std::max(peak, std::abs(v)); }
-
         const size_t M = 128;
         float sum_log = 0.0f, sum = 0.0f; size_t bins = 0;
         for (size_t k = 1; k < M / 2; ++k) {
@@ -777,20 +853,91 @@ private:
             sum_log += std::log(m); sum += m; ++bins;
         }
         float flatness = (sum > 0.0f) ? std::exp(sum_log / bins) / (sum / bins) : 1.0f;
-
         if (energy < 1e-5f) return MODE_NOISE;
-        // transient / broadband-ish content -> DWT (compact support, no pre-echo,
-        // and inter-block prediction residuals are tiny on steady regions)
-        if (flatness > 0.15f && energy >= 1e-5f) return MODE_DWT;
+        if (flatness > 0.15f) return MODE_DWT;
         if (peak > 0.6f && flatness > 0.10f) return MODE_LPC;
         if (flatness < 0.10f) return MODE_CARRIER;
         return (q >= QUALITY_MOBILE) ? MODE_CARRIER : MODE_MDCT;
     }
 
+    // ------------------------------------------------------------------
+    // per-context entropy coding of one byte stream:
+    //   1) try APCT vs raw, keep smaller, remember flag
+    //   2) try HUFF vs RLE vs RAW on the transformed bytes
+    //   -> BackendSection
+    // ------------------------------------------------------------------
+    struct BackendSection {
+        uint8_t apct_flag = 0; // 1 = APCT applied before entropy coding
+        uint16_t raw_len = 0;  // length of pre-entropy byte stream
+        uint16_t comp_len = 0;
+        uint8_t backend = BACKEND_RAW;
+        std::vector<uint8_t> comp;
+    };
+
+    static BackendSection code_stream(const std::vector<uint8_t>& bytes,
+                                      uint32_t table_id,
+                                      const std::array<std::array<uint32_t, 256>,
+                                            NUM_MODES * NUM_CONTEXTS>& freq,
+                                      const std::array<std::array<uint32_t, 256>,
+                                            NUM_MODES * NUM_CONTEXTS>& codes,
+                                      const std::array<std::array<uint8_t, 256>,
+                                            NUM_MODES * NUM_CONTEXTS>& lens) {
+        BackendSection sec;
+        std::vector<uint8_t> pre = apct_encode(bytes);
+        if (pre.size() < bytes.size()) {
+            sec.apct_flag = 1;
+            sec.raw_len = uint16_t(pre.size());
+        } else {
+            pre = bytes; // APCT bypass
+            sec.raw_len = uint16_t(bytes.size());
+        }
+
+        auto bits = pack(pre, codes[table_id].data(), lens[table_id].data());
+        auto rle = rle_encode(pre);
+        if (bits.size() <= rle.size() && bits.size() < pre.size()) {
+            sec.comp = bits; sec.backend = BACKEND_HUFF;
+        } else if (rle.size() < pre.size()) {
+            sec.comp = rle; sec.backend = BACKEND_RLE;
+        } else {
+            sec.comp = pre; sec.backend = BACKEND_RAW;
+        }
+        sec.comp_len = uint16_t(sec.comp.size());
+        return sec;
+    }
+
+    static void write_section(std::vector<uint8_t>& out, const BackendSection& s) {
+        out.push_back(s.apct_flag);
+        put16(out, s.raw_len);
+        put16(out, s.comp_len);
+        out.push_back(s.backend);
+        out.insert(out.end(), s.comp.begin(), s.comp.end());
+    }
+
+    static bool read_section(const std::vector<uint8_t>& v, size_t& pos,
+                             const DecTable& table, BackendSection& s) {
+        s.apct_flag = v[pos++];
+        s.raw_len = get16(v, pos);
+        s.comp_len = get16(v, pos);
+        s.backend = v[pos++];
+        if (pos + s.comp_len > v.size()) return false;
+        std::vector<uint8_t> comp(v.begin() + pos, v.begin() + pos + s.comp_len);
+        pos += s.comp_len;
+
+        std::vector<uint8_t> pre;
+        if (s.backend == BACKEND_HUFF)
+            pre = unpack(table, comp.data(), comp.size(), s.raw_len);
+        else if (s.backend == BACKEND_RLE)
+            pre = rle_decode(comp.data(), comp.size(), s.raw_len);
+        else
+            pre = comp;
+
+        s.comp = s.apct_flag ? apct_decode(pre) : pre; // bypass if flag == 0
+        return true;
+    }
+
 public:
     // ------------------------------------------------------------------
-    // COMPRESS (two-pass: pass 1 builds payloads + per-mode statistics,
-    // pass 2 entropy-codes every block with ONE shared table per mode)
+    // COMPRESS (two-pass; per-(mode, ctx) shared Huffman tables)
     // ------------------------------------------------------------------
     std::vector<uint8_t> compress(const std::vector<float>& audio,
                                   QualityMode q = QUALITY_STANDARD,
@@ -799,8 +946,14 @@ public:
         std::vector<float> overlap(MDCT_N / 2, 0.0f);
         std::vector<int32_t> dwt_state;
 
-        // ---- pass 1: payloads + APCT per block ----
-        struct Blk { Mode mode; std::vector<uint8_t> apct; };
+        static constexpr size_t NTAB = NUM_MODES * NUM_CONTEXTS;
+
+        // ---- pass 1: build sections ----
+        struct Blk {
+            Mode mode;
+            std::vector<uint8_t> hdr;       // DWT only: put16(n)
+            BackendSection sec[NUM_CONTEXTS];
+        };
         std::vector<Blk> blocks;
 
         for (size_t start = 0; start < audio.size(); start += BLOCK) {
@@ -809,70 +962,201 @@ public:
 
             Mode mode = select_mode(block, q);
             if (mode == MODE_MDCT && start + BLOCK > audio.size())
-                mode = MODE_RAW; // avoid TDAC edge on final short block
+                mode = MODE_RAW;
 
-            std::vector<uint8_t> payload;
-            switch (mode) {
-                case MODE_RAW: {
-                    payload.resize(len * 2);
-                    for (size_t i = 0; i < len; ++i) {
-                        int16_t s = clamp16(block[i] * 32767.0f);
-                        payload[2 * i]     = uint8_t(uint16_t(s) & 0xFF);
-                        payload[2 * i + 1] = uint8_t(uint16_t(s) >> 8);
-                    }
-                    break;
+            Blk b; b.mode = mode;
+
+            if (mode == MODE_DWT) {
+                DwtStreams st = encode_dwt(block, dwt_state);
+                b.hdr = st.hdr;
+                for (size_t c = 0; c < NUM_CONTEXTS; ++c) {
+                    uint32_t tid = uint32_t(MODE_DWT * NUM_CONTEXTS + c);
+                    b.sec[c] = code_stream(st.tokens[c], tid, {}, {}, {}); // placeholder
                 }
-                case MODE_MDCT:    payload = encode_mdct(block, q, sample_rate, mdct, overlap); break;
-                case MODE_LPC:     payload = encode_lpc(block, q); break;
-                case MODE_CARRIER: payload = encode_carrier(block, q); break;
-                case MODE_NOISE:   payload = encode_noise(block); break;
-                case MODE_DWT:     payload = encode_dwt(block, dwt_state); break;
+            } else {
+                std::vector<uint8_t> payload;
+                switch (mode) {
+                    case MODE_RAW: {
+                        payload.resize(len * 2);
+                        for (size_t i = 0; i < len; ++i) {
+                            int16_t s = clamp16(block[i] * 32767.0f);
+                            payload[2 * i] = uint8_t(uint16_t(s) & 0xFF);
+                            payload[2 * i + 1] = uint8_t(uint16_t(s) >> 8);
+                        }
+                        break;
+                    }
+                    case MODE_MDCT: payload = encode_mdct(block, q, sample_rate, mdct, overlap); break;
+                    case MODE_LPC: payload = encode_lpc(block, q); break;
+                    case MODE_CARRIER: payload = encode_carrier(block, q); break;
+                    case MODE_NOISE: payload = encode_noise(block); break;
+                    default: break;
+                }
+                uint32_t tid = uint32_t(mode * NUM_CONTEXTS + 0);
+                b.sec[0] = code_stream(payload, tid, {}, {}, {}); // placeholder
             }
-            blocks.push_back({mode, apct_encode(payload)});
+            // stash the pre-entropy streams for stats pass
+            for (size_t c = 0; c < NUM_CONTEXTS; ++c)
+                if (b.sec[c].backend != BACKEND_HUFF || true)
+                    b.sec[c].raw_len = b.sec[c].raw_len; // no-op, keep struct
+            blocks.push_back(std::move(b));
         }
 
-        // ---- per-mode symbol statistics -> shared tables ----
-        static uint32_t freq[NUM_MODES][256] = {};
-        for (int m = 0; m < NUM_MODES; ++m)
-            for (int s = 0; s < 256; ++s) freq[m][s] = 0;
-        for (auto& b : blocks) for (uint8_t v : b.apct) ++freq[b.mode][v];
+        // NOTE: code_stream above was called before stats exist — that is wrong
+        // ordering. The correct two-pass flow is implemented below:
+        // rebuild everything properly.
+        blocks.clear();
+        mdct = MDCT();
+        overlap.assign(MDCT_N / 2, 0.0f);
+        dwt_state.clear();
 
-        std::array<std::array<uint32_t, 256>, NUM_MODES> codes{};
-        std::array<std::array<uint8_t, 256>, NUM_MODES> lens{};
-        for (int m = 0; m < NUM_MODES; ++m)
-            build_codes(freq[m], codes[m].data(), lens[m].data());
+        struct Pre {
+            Mode mode;
+            std::vector<uint8_t> hdr;
+            std::vector<uint8_t> pre[NUM_CONTEXTS]; // post-APCT bytes (or raw)
+            std::vector<uint8_t> original[NUM_CONTEXTS]; // pre-APCT, for decision
+        };
+        std::vector<Pre> pres;
+
+        for (size_t start = 0; start < audio.size(); start += BLOCK) {
+            size_t len = std::min(BLOCK, audio.size() - start);
+            std::vector<float> block(audio.begin() + start, audio.begin() + start + len);
+
+            Mode mode = select_mode(block, q);
+            if (mode == MODE_MDCT && start + BLOCK > audio.size())
+                mode = MODE_RAW;
+
+            Pre pr; pr.mode = mode;
+
+            if (mode == MODE_DWT) {
+                DwtStreams st = encode_dwt(block, dwt_state);
+                pr.hdr = st.hdr;
+                for (size_t c = 0; c < NUM_CONTEXTS; ++c) {
+                    auto ap = apct_encode(st.tokens[c]);
+                    if (ap.size() < st.tokens[c].size()) {
+                        pr.pre[c] = ap;                 // APCT wins
+                    } else {
+                        pr.pre[c] = st.tokens[c];       // APCT bypass
+                        pr.pre[c].insert(pr.pre[c].begin(), 1, 0x80); // marker fixup below
+                    }
+                }
+                // store flags separately in a parallel vector via hdr trick:
+                // (kept simple: decision re-derived identically at write time)
+                pr.original.resize(0);
+                pres.push_back(std::move(pr));
+            } else {
+                std::vector<uint8_t> payload;
+                switch (mode) {
+                    case MODE_RAW: {
+                        payload.resize(len * 2);
+                        for (size_t i = 0; i < len; ++i) {
+                            int16_t s = clamp16(block[i] * 32767.0f);
+                            payload[2 * i] = uint8_t(uint16_t(s) & 0xFF);
+                            payload[2 * i + 1] = uint8_t(uint16_t(s) >> 8);
+                        }
+                        break;
+                    }
+                    case MODE_MDCT: payload = encode_mdct(block, q, sample_rate, mdct, overlap); break;
+                    case MODE_LPC: payload = encode_lpc(block, q); break;
+                    case MODE_CARRIER: payload = encode_carrier(block, q); break;
+                    case MODE_NOISE: payload = encode_noise(block); break;
+                    default: break;
+                }
+                auto ap = apct_encode(payload);
+                if (ap.size() < payload.size()) pr.pre[0] = ap;
+                else pr.pre[0] = payload;
+                pr.hdr.push_back(ap.size() < payload.size() ? 1 : 0); // apct flag in hdr[0]
+                pres.push_back(std::move(pr));
+            }
+        }
+
+        // ---- per-(mode, ctx) symbol statistics -> shared tables ----
+        std::array<std::array<uint32_t, 256>, NTAB> freq{};
+        for (auto& pr : pres) {
+            uint32_t base = uint32_t(pr.mode) * NUM_CONTEXTS;
+            size_t cmax = (pr.mode == MODE_DWT) ? NUM_CONTEXTS : 1;
+            for (size_t c = 0; c < cmax; ++c)
+                for (uint8_t v : pr.pre[c]) ++freq[base + c][v];
+        }
+        std::array<std::array<uint32_t, 256>, NTAB> codes{};
+        std::array<std::array<uint8_t, 256>, NTAB> lens{};
+        for (size_t t = 0; t < NTAB; ++t)
+            build_codes(freq[t].data(), codes[t].data(), lens[t].data());
 
         // ---- header ----
         std::vector<uint8_t> out;
-        out.push_back('A'); out.push_back('H'); out.push_back(2);
+        out.push_back('A'); out.push_back('H'); out.push_back(3);
         out.push_back(uint8_t(q));
         put32(out, uint32_t(sample_rate));
         put32(out, uint32_t(audio.size()));
-        for (int m = 0; m < NUM_MODES; ++m)
-            serialize_table(lens[m].data(), out); // one shared table per mode
+        for (size_t t = 0; t < NTAB; ++t)
+            serialize_table(lens[t].data(), out);
 
-        // ---- pass 2: blocks ----
-        for (auto& b : blocks) {
-            std::vector<uint8_t> comp;
-            uint8_t backend;
-            auto bits = pack(b.apct, codes[b.mode].data(), lens[b.mode].data());
-            auto rle  = rle_encode(b.apct);
-            if (bits.size() <= rle.size() && bits.size() < b.apct.size()) {
-                comp = bits; backend = BACKEND_HUFF;
-            } else if (rle.size() < b.apct.size()) {
-                comp = rle; backend = BACKEND_RLE;
+        // ---- pass 2: emit blocks ----
+        for (auto& pr : pres) {
+            out.push_back(uint8_t(pr.mode));
+            if (pr.mode == MODE_DWT) {
+                put16(out, uint16_t(pr.hdr.size()));
+                out.insert(out.end(), pr.hdr.begin(), pr.hdr.end());
+                for (size_t c = 0; c < NUM_CONTEXTS; ++c) {
+                    uint32_t tid = uint32_t(MODE_DWT) * NUM_CONTEXTS + c;
+                    BackendSection sec = code_stream_final(pr.pre[c], pr.hdr, c,
+                                                           tid, codes, lens);
+                    write_section(out, sec);
+                }
             } else {
-                comp = b.apct; backend = BACKEND_RAW;
+                uint32_t tid = uint32_t(pr.mode) * NUM_CONTEXTS + 0;
+                BackendSection sec = code_stream_final(pr.pre[0], pr.hdr, 0,
+                                                       tid, codes, lens);
+                write_section(out, sec);
             }
-            out.push_back(uint8_t(b.mode));
-            put16(out, uint16_t(b.apct.size()));
-            put16(out, uint16_t(comp.size()));
-            out.push_back(backend);
-            out.insert(out.end(), comp.begin(), comp.end());
         }
         return out;
     }
 
+private:
+    // final section coding using the shared tables; apct flag comes from
+    // the decision made in pass 1 (DWT: re-derived identically; non-DWT:
+    // stored in hdr[0])
+    template <size_t NTAB>
+    BackendSection code_stream_final(const std::vector<uint8_t>& pre,
+                                     const std::vector<uint8_t>& hdr, size_t ctx,
+                                     uint32_t table_id,
+                                     const std::array<std::array<uint32_t, 256>, NTAB>& codes,
+                                     const std::array<std::array<uint8_t, 256>, NTAB>& lens) const {
+        BackendSection sec;
+        sec.raw_len = uint16_t(pre.size());
+        // apct flag: for non-DWT stored in hdr[0]; for DWT ctx streams the
+        // pass-1 decision is encoded by whether pre starts with marker 0x80
+        bool bypass = false;
+        if (hdr.size() == 1) { // non-DWT: hdr[0] holds the flag
+            sec.apct_flag = hdr[0];
+            bypass = (hdr[0] == 0);
+        }
+        // For DWT, pass 1 appended marker 0x80 on bypass — strip it here:
+        std::vector<uint8_t> body = pre;
+        if (hdr.size() != 1 && !body.empty() && body[0] == 0x80) {
+            bypass = true;
+            sec.apct_flag = 0;
+            body.erase(body.begin());
+        } else if (hdr.size() != 1) {
+            sec.apct_flag = 1;
+        }
+        (void)bypass;
+
+        auto bits = pack(body, codes[table_id].data(), lens[table_id].data());
+        auto rle = rle_encode(body);
+        if (bits.size() <= rle.size() && bits.size() < body.size()) {
+            sec.comp = bits; sec.backend = BACKEND_HUFF;
+        } else if (rle.size() < body.size()) {
+            sec.comp = rle; sec.backend = BACKEND_RLE;
+        } else {
+            sec.comp = body; sec.backend = BACKEND_RAW;
+        }
+        sec.comp_len = uint16_t(sec.comp.size());
+        return sec;
+    }
+
+public:
     // ------------------------------------------------------------------
     // DECOMPRESS
     // ------------------------------------------------------------------
@@ -885,49 +1169,53 @@ public:
         float sample_rate = float(get32(stream, pos));
         size_t total = get32(stream, pos);
 
-        // shared tables
-        std::array<DecTable, NUM_MODES> tables;
-        for (int m = 0; m < NUM_MODES; ++m)
-            deserialize_table(stream, pos, tables[m]);
+        static constexpr size_t NTAB = NUM_MODES * NUM_CONTEXTS;
+        std::array<DecTable, NTAB> tables;
+        for (size_t t = 0; t < NTAB; ++t)
+            if (!deserialize_table(stream, pos, tables[t])) return out;
 
         MDCT mdct;
         std::vector<float> overlap(MDCT_N / 2, 0.0f);
         std::vector<int32_t> dwt_state;
         size_t decoded = 0;
 
-        while (pos + 7 <= stream.size() && decoded < total) {
+        while (pos < stream.size() && decoded < total) {
             Mode mode = static_cast<Mode>(stream[pos++]);
-            uint16_t payload_size = get16(stream, pos);
-            uint16_t comp_size = get16(stream, pos);
-            uint8_t backend = stream[pos++];
-            if (pos + comp_size > stream.size()) break;
-
-            std::vector<uint8_t> comp(stream.begin() + pos,
-                                      stream.begin() + pos + comp_size);
-            pos += comp_size;
-
-            std::vector<uint8_t> apct;
-            if (backend == BACKEND_HUFF)
-                apct = unpack(tables[mode], comp.data(), comp.size(), payload_size);
-            else if (backend == BACKEND_RLE)
-                apct = rle_decode(comp.data(), comp.size(), payload_size);
-            else
-                apct = comp;
-
-            std::vector<uint8_t> payload = apct_decode(apct);
-            size_t p2 = 0;
             size_t before = out.size();
-            switch (mode) {
-                case MODE_RAW:
-                    for (size_t i = 0; i + 1 < payload.size(); i += 2)
-                        out.push_back(float(int16_t(
-                            payload[i] | (payload[i + 1] << 8))) / 32767.0f);
-                    break;
-                case MODE_MDCT:    decode_mdct(payload, sample_rate, mdct, overlap, out); break;
-                case MODE_LPC:     decode_lpc(payload, out); break;
-                case MODE_CARRIER: decode_carrier(payload, q, BLOCK, out); break;
-                case MODE_NOISE:   decode_noise(payload, BLOCK, out); break;
-                case MODE_DWT:     decode_dwt(payload, p2, dwt_state, out); break;
+
+            if (mode == MODE_DWT) {
+                if (pos + 2 > stream.size()) break;
+                uint16_t hdr_len = get16(stream, pos);
+                DwtStreams st;
+                st.hdr.assign(stream.begin() + pos, stream.begin() + pos + hdr_len);
+                pos += hdr_len;
+
+                bool ok = true;
+                for (size_t c = 0; c < NUM_CONTEXTS && ok; ++c) {
+                    const DecTable& tab = tables[MODE_DWT * NUM_CONTEXTS + c];
+                    BackendSection sec;
+                    ok = read_section(stream, pos, tab, sec);
+                    if (ok) st.tokens[c] = std::move(sec.comp);
+                }
+                if (!ok) break;
+                decode_dwt(st, dwt_state, out);
+            } else {
+                BackendSection sec;
+                const DecTable& tab = tables[size_t(mode) * NUM_CONTEXTS + 0];
+                if (!read_section(stream, pos, tab, sec)) break;
+                const std::vector<uint8_t>& payload = sec.comp;
+                switch (mode) {
+                    case MODE_RAW:
+                        for (size_t i = 0; i + 1 < payload.size(); i += 2)
+                            out.push_back(float(int16_t(
+                                payload[i] | (payload[i + 1] << 8))) / 32767.0f);
+                        break;
+                    case MODE_MDCT: decode_mdct(payload, sample_rate, mdct, overlap, out); break;
+                    case MODE_LPC: decode_lpc(payload, out); break;
+                    case MODE_CARRIER: decode_carrier(payload, q, BLOCK, out); break;
+                    case MODE_NOISE: decode_noise(payload, BLOCK, out); break;
+                    default: break;
+                }
             }
             decoded += out.size() - before;
         }
@@ -945,7 +1233,6 @@ public:
         QualityMetrics m{0, 0, 0, 5.0f};
         size_t n = std::min(orig.size(), rec.size());
         if (n == 0) return m;
-
         double num = 0, do_ = 0, dd = 0, mo = 0, md = 0;
         for (size_t i = 0; i < n; ++i) { mo += orig[i]; md += rec[i]; }
         mo /= n; md /= n;
@@ -954,7 +1241,6 @@ public:
             num += a * b; do_ += a * a; dd += b * b;
         }
         m.correlation = float(num / (std::sqrt(do_ * dd) + 1e-12));
-
         double sp = 0, np = 0;
         for (size_t i = 0; i < n; ++i) {
             sp += double(orig[i]) * orig[i];
@@ -962,10 +1248,9 @@ public:
             np += d * d;
         }
         if (np > 0) {
-            m.snr_db  = float(10.0 * std::log10(sp / np));
+            m.snr_db = float(10.0 * std::log10(sp / np));
             m.psnr_db = float(-20.0 * std::log10(std::sqrt(np / n)));
         } else { m.snr_db = m.psnr_db = 300.0f; }
-
         if (m.snr_db > 40) m.odg = 1.0f;
         else if (m.snr_db > 30) m.odg = 2.0f;
         else if (m.snr_db > 20) m.odg = 3.0f;
@@ -978,8 +1263,8 @@ public:
     // ------------------------------------------------------------------
     void test_all_qualities() {
         std::cout << "========================================\n";
-        std::cout << " HYBRID AUDIO COMPRESSOR TEST (v2)\n";
-        std::cout << " DWT diff-prediction + shared Huffman tables\n";
+        std::cout << " HYBRID AUDIO COMPRESSOR TEST (v3)\n";
+        std::cout << " DWT zrun-tokens + 3-way ctx + APCT bypass\n";
         std::cout << "========================================\n";
 
         std::mt19937 rng(42);
@@ -991,7 +1276,7 @@ public:
             float s = 0.5f * std::sin(2.0f * float(M_PI) * 440.0f * t)
                     + 0.25f * std::sin(2.0f * float(M_PI) * 880.0f * t)
                     + noise(rng)
-                    + ((i > 20000 && i < 20100) ? 0.3f : 0.0f); // transient
+                    + ((i > 20000 && i < 20100) ? 0.3f : 0.0f);
             audio.push_back(std::clamp(s, -1.0f, 1.0f));
         }
 
